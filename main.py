@@ -45,6 +45,7 @@ TEXT_EXTS = {
     ".go", ".java", ".rb", ".xml", ".html", ".css", ".sql", ".log", ".csv",
 }
 IMAGE_MIMES = ("image/jpeg", "image/png", "image/gif", "image/webp")
+UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
 
 
 def _session_header(session_id):
@@ -2656,13 +2657,10 @@ def handle_media(cfg, tg, msg, thread_id, state):
         doc = msg["document"]
         tg_file = doc
         mime = doc.get("mime_type", "")
-        if mime.startswith("text/") or os.path.splitext(doc.get("file_name", ""))[1].lower() in TEXT_EXTS:
-            pass  # handled below
-        elif mime not in IMAGE_MIMES:
-            name = doc.get("file_name", "file")
-            size = doc.get("file_size", 0)
-            tg.send(msg["chat"]["id"], "received <code>%s</code> (%s) - this type is not processed yet" % (_esc(name), _human(size)), thread_id)
-            return
+        # text/images are inlined below; every other type is saved to
+        # UPLOAD_DIR and the model gets its path, so archives and binaries
+        # are reachable with the bash tool instead of being refused.
+        pass
     elif msg.get("video"):
         tg_file = msg["video"]
     elif msg.get("voice"):
@@ -2693,12 +2691,15 @@ def handle_media(cfg, tg, msg, thread_id, state):
                 data = fh.read(200_000)
             doc_note = "attached file %s:\n```\n%s\n```" % (tg_file.get("file_name", path), data)
         else:
-            doc_note = "user sent a %s file" % mime
+            saved = _keep_upload(path, tg_file.get("file_name"), msg)
+            doc_note = ("attached file saved to %s (%s, %s) - read it with the"
+                        " bash tool" % (saved, _human(os.path.getsize(saved)), mime))
     finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        if os.path.exists(path):   # moved aside by _keep_upload, else dropped
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
     if not images and not doc_note:
         return
@@ -3160,6 +3161,28 @@ def _arg(msg):
 
 def _esc(s):
     return html.escape(s, quote=False)
+
+
+def _keep_upload(tmp_path, name, msg=None):
+    """Move a downloaded document into UPLOAD_DIR, keeping a usable name.
+
+    The temp name from tg.download() carries no meaning, so the original
+    file_name (sanitised) plus a timestamp is what survives; a collision gets
+    a counter. Returns the final path."""
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    base = os.path.basename(name or os.path.basename(tmp_path)) or "file"
+    base = "".join(c if c.isalnum() or c in "._- " else "_" for c in base).strip() \
+        or "file"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    final = os.path.join(UPLOAD_DIR, "%s-%s" % (stamp, base))
+    n = 1
+    while os.path.exists(final):
+        stem, ext = os.path.splitext(base)
+        final = os.path.join(UPLOAD_DIR, "%s-%s-%d%s" % (stamp, stem, n, ext))
+        n += 1
+    os.replace(tmp_path, final)
+    log.info("upload saved: %s", final)
+    return final
 
 
 def _human(n):
