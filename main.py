@@ -1387,6 +1387,11 @@ def _apply_title(cfg, tg, state, chat_id, thread_id, title, source):
         try:
             tg.edit_topic(chat_id, thread_id, title)
             state.topic_names[(chat_id, thread_id)] = title
+            if state.store:
+                # the topics row caches the Telegram title: keep it in step, or
+                # a restart reloads the stale placeholder ("New session") and
+                # every later mirror starts from the wrong name
+                state.store.set_topic_name(chat_id, thread_id, title)
         except Exception as e:
             log.warning("topic title rename failed: %s", e)
     log.info("session titled (%s): chat=%s thread=%s %r",
