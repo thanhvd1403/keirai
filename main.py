@@ -140,8 +140,7 @@ class State:
             if model:
                 self.model[key] = model
         for (chat_id, thread_id), m in self.store.load_meta().items():
-            if not m.get("session_id"):
-                m["session_id"] = sessions.new_session_id()
+            # ids are guaranteed by the store's backfill at open; no fallback
             self.meta[(chat_id, None if thread_id == 0 else thread_id)] = m
         for key in list(self.history):
             if key not in self.meta:  # sessions predating meta (or meta-less)
