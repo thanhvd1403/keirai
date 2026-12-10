@@ -24,14 +24,11 @@ SCHEMA = """
 --   visible = seq in [base_seq, base_seq + n_msgs)
 -- Compaction lowers n_msgs (and moves base_seq forward) instead of deleting,
 -- so the raw conversation survives every fold - the same property opencode
--- gets from its message table. `messages` is the pre-append-only blob and is
--- emptied by _migrate() on first boot; it stays in the schema so an old
--- database still opens.
+-- gets from its message table.
 CREATE TABLE IF NOT EXISTS sessions (
   chat_id INTEGER NOT NULL,
   thread_id INTEGER NOT NULL,
   model TEXT,
-  messages TEXT NOT NULL DEFAULT '',
   updated_at REAL NOT NULL,
   base_seq INTEGER NOT NULL DEFAULT 1,
   n_msgs INTEGER NOT NULL DEFAULT 0,
@@ -83,85 +80,8 @@ class Store:
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
-            self._add_missing_columns()
-            self._drop_topic_name()
-            self._migrate()
             self._backfill_meta()
             self.conn.commit()
-
-    def _add_missing_columns(self):
-        """ALTER for databases created before append-only messages.
-
-        SQLite has no `ADD COLUMN IF NOT EXISTS`; PRAGMA tells us what is
-        there. Steady state this writes nothing (no DDL, no transaction)."""
-        have = {r[1] for r in self.conn.execute("PRAGMA table_info(sessions)")}
-        for name, decl in (("base_seq", "INTEGER NOT NULL DEFAULT 1"),
-                           ("n_msgs", "INTEGER NOT NULL DEFAULT 0"),
-                           ("next_seq", "INTEGER NOT NULL DEFAULT 1")):
-            if name not in have:
-                self.conn.execute("ALTER TABLE sessions ADD COLUMN %s %s"
-                                  % (name, decl))
-
-    def _drop_topic_name(self):
-        """One-time: fold topics.name into session_meta.name, then drop it.
-
-        The title used to live in two places - topics.name cached the Telegram
-        title, session_meta.name the session's own - and the copies drifted: a
-        topic the agent titled kept its creation placeholder here and
-        re-mirrored it after every restart. session_meta.name is now the only
-        store, so a name that exists ONLY here is copied across first.
-
-        A topics row with no session_meta row has no session to name; its title
-        goes with the column and is re-read from Telegram if the topic is ever
-        bound. PRAGMA first, so steady state writes nothing."""
-        have = {r[1] for r in self.conn.execute("PRAGMA table_info(topics)")}
-        if "name" not in have:
-            return
-        self.conn.execute(
-            "UPDATE session_meta SET name = ("
-            "  SELECT t.name FROM topics t WHERE t.chat_id = session_meta.chat_id"
-            "  AND t.thread_id = session_meta.thread_id)"
-            " WHERE (name IS NULL OR name = '')"
-            "   AND EXISTS (SELECT 1 FROM topics t"
-            "               WHERE t.chat_id = session_meta.chat_id"
-            "                 AND t.thread_id = session_meta.thread_id"
-            "                 AND t.name IS NOT NULL AND t.name != '')")
-        try:
-            self.conn.execute("ALTER TABLE topics DROP COLUMN name")
-            log.info("migration: topics.name folded into session_meta.name, column dropped")
-        except sqlite3.OperationalError as e:  # sqlite < 3.35: leave it unused
-            log.warning("migration: could not drop topics.name (%s) - the column"
-                        " stays but is no longer read or written", e)
-
-    def _migrate(self):
-        """Move history blobs into session_messages, once.
-
-        A row is unconverted while it still carries a JSON blob and claims no
-        visible messages; nothing else qualifies, so this is a no-op from the
-        second boot on. seq is 1-based and preserved across the conversion so
-        the archive below the first fold starts exactly where the blob did."""
-        rows = self.conn.execute(
-            "SELECT chat_id, thread_id, messages FROM sessions"
-            " WHERE n_msgs = 0 AND messages != ''").fetchall()
-        for chat_id, thread_id, blob in rows:
-            try:
-                messages = json.loads(blob)
-            except ValueError:
-                log.warning("migration: unreadable history blob for"
-                            " chat=%s thread=%s - left as is", chat_id, thread_id)
-                continue
-            self.conn.execute(
-                "DELETE FROM session_messages WHERE chat_id=? AND thread_id=?",
-                (chat_id, thread_id))
-            self.conn.executemany(
-                "INSERT INTO session_messages (chat_id, thread_id, seq, payload)"
-                " VALUES (?, ?, ?, ?)",
-                [(chat_id, thread_id, i + 1, json.dumps(m, ensure_ascii=False))
-                 for i, m in enumerate(messages)])
-            self.conn.execute(
-                "UPDATE sessions SET messages='', base_seq=1, n_msgs=?, next_seq=?"
-                " WHERE chat_id=? AND thread_id=?",
-                (len(messages), len(messages) + 1, chat_id, thread_id))
 
     def _backfill_meta(self):
         """Give pre-existing sessions a session id; fill any NULL ids.
@@ -214,8 +134,8 @@ class Store:
                     " VALUES (?, ?, ?, ?)", fresh)
                 nxt += len(fresh)
             self.conn.execute(
-                "INSERT INTO sessions (chat_id, thread_id, model, messages, updated_at,"
-                " base_seq, n_msgs, next_seq) VALUES (?, ?, ?, '', ?, ?, ?, ?)"
+                "INSERT INTO sessions (chat_id, thread_id, model, updated_at,"
+                " base_seq, n_msgs, next_seq) VALUES (?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(chat_id, thread_id) DO UPDATE SET"
                 " model=excluded.model, updated_at=excluded.updated_at,"
                 " base_seq=excluded.base_seq, n_msgs=excluded.n_msgs,"
@@ -343,9 +263,9 @@ class Store:
                 "DELETE FROM session_messages WHERE chat_id=? AND thread_id=?",
                 (chat_id, thread_id))
             self.conn.execute(
-                "INSERT OR REPLACE INTO sessions (chat_id, thread_id, model, messages,"
+                "INSERT OR REPLACE INTO sessions (chat_id, thread_id, model,"
                 " updated_at, base_seq, n_msgs, next_seq)"
-                " VALUES (?, ?, NULL, '', ?, 1, 0, 1)", (chat_id, thread_id, now))
+                " VALUES (?, ?, NULL, ?, 1, 0, 1)", (chat_id, thread_id, now))
             self.conn.execute(
                 "DELETE FROM session_meta WHERE chat_id=? AND thread_id=?",
                 (chat_id, thread_id))

@@ -30,8 +30,8 @@ class StoreCase(unittest.TestCase):
         """A database written before session_meta existed still gets ids."""
         store = sessions.Store(self.path)
         store.conn.execute(
-            "INSERT INTO sessions (chat_id, thread_id, model, messages, updated_at) "
-            "VALUES (1, 0, 'go/m', '[]', 1700000000)")
+            "INSERT INTO sessions (chat_id, thread_id, model, updated_at) "
+            "VALUES (1, 0, 'go/m', 1700000000)")
         store.conn.execute("DELETE FROM session_meta")   # simulate the old schema
         store.conn.commit()
         store.conn.close()
@@ -47,8 +47,8 @@ class StoreCase(unittest.TestCase):
         """Steady state: nothing to insert, ids untouched."""
         store = sessions.Store(self.path)
         store.conn.execute(
-            "INSERT INTO sessions (chat_id, thread_id, model, messages, updated_at) "
-            "VALUES (2, 7, 'go/m', '[]', 1700000000)")
+            "INSERT INTO sessions (chat_id, thread_id, model, updated_at) "
+            "VALUES (2, 7, 'go/m', 1700000000)")
         store.conn.commit()
         store.conn.close()
 
@@ -68,51 +68,6 @@ class StoreCase(unittest.TestCase):
         before = open(self.path, "rb").read()
         sessions.Store(self.path).conn.close()
         self.assertEqual(before, open(self.path, "rb").read())
-
-    def test_topic_name_folds_into_session_meta_and_column_drops(self):
-        """A database from the two-name era keeps its titles: any name that
-        exists only in topics.name moves to session_meta.name, then the column
-        is dropped so the two can never drift again."""
-        conn = sqlite3.connect(self.path)
-        conn.executescript("""
-            CREATE TABLE topics (chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
-                                 name TEXT, PRIMARY KEY (chat_id, thread_id));
-            CREATE TABLE session_meta (chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
-                                 session_id TEXT, name TEXT,
-                                 cost_usd REAL NOT NULL DEFAULT 0,
-                                 tokens_in INTEGER NOT NULL DEFAULT 0,
-                                 tokens_out INTEGER NOT NULL DEFAULT 0,
-                                 tokens_cached_read INTEGER NOT NULL DEFAULT 0,
-                                 tokens_cached_write INTEGER NOT NULL DEFAULT 0,
-                                 PRIMARY KEY (chat_id, thread_id));
-            INSERT INTO topics VALUES (1, 10, 'from the topic column');
-            INSERT INTO topics VALUES (1, 11, 'unbound topic');
-            INSERT INTO session_meta (chat_id, thread_id, session_id, name)
-                 VALUES (1, 10, 'sid-a', NULL);
-            INSERT INTO session_meta (chat_id, thread_id, session_id, name)
-                 VALUES (1, 12, 'sid-b', 'kept');
-        """)
-        conn.commit()
-        conn.close()
-
-        store = sessions.Store(self.path)
-        cols = {r[1] for r in store.conn.execute("PRAGMA table_info(topics)")}
-        self.assertNotIn("name", cols, "topics.name should be gone")
-        names = {k: m["name"] for k, m in store.load_meta().items()}
-        self.assertEqual(names[(1, 10)], "from the topic column")   # folded in
-        self.assertEqual(names[(1, 12)], "kept")                    # untouched
-        self.assertEqual(sorted(store.load_topics()), [(1, 10), (1, 11)])
-        store.close()
-
-    def test_topic_name_migration_is_a_noop_the_second_time(self):
-        store = sessions.Store(self.path)
-        store.add_topic(7, 5)
-        store.close()
-        again = sessions.Store(self.path)      # second boot: no DDL, no writes
-        self.assertEqual(again.load_topics(), [(7, 5)])
-        self.assertEqual({r[1] for r in again.conn.execute("PRAGMA table_info(topics)")},
-                         {"chat_id", "thread_id"})
-        again.close()
 
 class AppendOnlyCase(unittest.TestCase):
     """History is append-only: one row per message, written once. Compaction
@@ -177,27 +132,3 @@ class AppendOnlyCase(unittest.TestCase):
         self.assertEqual([m["content"] for m in self.store.load_sessions()[0][3]],
                          ["m0", "m1", "m2"])
         self.assertEqual(self.store.archive_count(1, 5), 0)
-
-    def test_migrates_a_blob_database_once(self):
-        """Databases written by the old INSERT OR REPLACE path convert on the
-        first boot, and only the first: the second boot must not duplicate."""
-        import json
-        self.store.conn.execute(
-            "INSERT INTO sessions (chat_id, thread_id, model, messages, updated_at)"
-            " VALUES (9, 0, 'go/m', ?, 1700000000)",
-            (json.dumps(self._msgs(3)),))
-        self.store.conn.commit()
-        self.store.close()
-
-        self.store = sessions.Store(self.path)
-        self.assertEqual([m["content"] for m in self._visible()],
-                         ["m0", "m1", "m2"])
-        self.assertEqual(self._rows(), 3)
-        self.assertEqual(
-            self.store.conn.execute(
-                "SELECT messages FROM sessions WHERE chat_id=9").fetchone()[0], "")
-        self.store.close()
-
-        self.store = sessions.Store(self.path)   # idempotent
-        self.assertEqual(self._rows(), 3)
-        self.assertEqual(len(self._visible()), 3)
