@@ -27,8 +27,9 @@ def parse_key(key):
 
 
 def _names(store):
-    return {(chat_id, thread_id): name
-            for chat_id, thread_id, name in store.load_topics()}
+    """Session names - the only place a name is stored (topics is a registry)."""
+    return {key: (meta.get("name") or "")
+            for key, meta in store.load_meta().items()}
 
 
 def cmd_list(store, args):
@@ -92,7 +93,7 @@ def cmd_rename(store, args):
     if thread_id is None:
         print("main chat has no topic to rename; use a topic key like 123:456")
         return 1
-    store.set_topic_name(chat_id, thread_id, args.name)
+    store.set_session_name(chat_id, thread_id, args.name)
     print("renamed session chat=%s thread=%s -> %r" % (chat_id, thread_id, args.name))
     return 0
 

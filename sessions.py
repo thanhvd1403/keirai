@@ -45,10 +45,14 @@ CREATE TABLE IF NOT EXISTS session_messages (
   payload TEXT NOT NULL,
   PRIMARY KEY (chat_id, thread_id, seq)
 );
+-- Registry only: which threads are topics we created. The NAME lives in
+-- session_meta.name alone. A second copy here is what let the two drift (a
+-- topic titled by the agent kept its creation placeholder in this column and
+-- re-mirrored it after a restart). A topic with no session therefore has no
+-- name anywhere - correct, because it is unbound.
 CREATE TABLE IF NOT EXISTS topics (
   chat_id INTEGER NOT NULL,
   thread_id INTEGER NOT NULL,
-  name TEXT,
   PRIMARY KEY (chat_id, thread_id)
 );
 CREATE TABLE IF NOT EXISTS session_meta (
@@ -80,6 +84,7 @@ class Store:
         with self.lock:
             self.conn.executescript(SCHEMA)
             self._add_missing_columns()
+            self._drop_topic_name()
             self._migrate()
             self._backfill_meta()
             self.conn.commit()
@@ -96,6 +101,37 @@ class Store:
             if name not in have:
                 self.conn.execute("ALTER TABLE sessions ADD COLUMN %s %s"
                                   % (name, decl))
+
+    def _drop_topic_name(self):
+        """One-time: fold topics.name into session_meta.name, then drop it.
+
+        The title used to live in two places - topics.name cached the Telegram
+        title, session_meta.name the session's own - and the copies drifted: a
+        topic the agent titled kept its creation placeholder here and
+        re-mirrored it after every restart. session_meta.name is now the only
+        store, so a name that exists ONLY here is copied across first.
+
+        A topics row with no session_meta row has no session to name; its title
+        goes with the column and is re-read from Telegram if the topic is ever
+        bound. PRAGMA first, so steady state writes nothing."""
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(topics)")}
+        if "name" not in have:
+            return
+        self.conn.execute(
+            "UPDATE session_meta SET name = ("
+            "  SELECT t.name FROM topics t WHERE t.chat_id = session_meta.chat_id"
+            "  AND t.thread_id = session_meta.thread_id)"
+            " WHERE (name IS NULL OR name = '')"
+            "   AND EXISTS (SELECT 1 FROM topics t"
+            "               WHERE t.chat_id = session_meta.chat_id"
+            "                 AND t.thread_id = session_meta.thread_id"
+            "                 AND t.name IS NOT NULL AND t.name != '')")
+        try:
+            self.conn.execute("ALTER TABLE topics DROP COLUMN name")
+            log.info("migration: topics.name folded into session_meta.name, column dropped")
+        except sqlite3.OperationalError as e:  # sqlite < 3.35: leave it unused
+            log.warning("migration: could not drop topics.name (%s) - the column"
+                        " stays but is no longer read or written", e)
 
     def _migrate(self):
         """Move history blobs into session_messages, once.
@@ -398,23 +434,18 @@ class Store:
 
     # ------------------------------------------------ topics
 
-    def add_topic(self, chat_id, thread_id, name=None):
+    def add_topic(self, chat_id, thread_id):
+        """Register a topic thread. The name belongs to the session."""
         with self.lock:
-            self.conn.execute("INSERT OR REPLACE INTO topics (chat_id, thread_id, name) "
-                              "VALUES (?, ?, ?)", (chat_id, thread_id, name))
-            self.conn.commit()
-
-    def set_topic_name(self, chat_id, thread_id, name):
-        with self.lock:
-            self.conn.execute("UPDATE topics SET name=? WHERE chat_id=? AND thread_id=?",
-                              (name, chat_id, thread_id))
+            self.conn.execute("INSERT OR IGNORE INTO topics (chat_id, thread_id)"
+                              " VALUES (?, ?)", (chat_id, thread_id))
             self.conn.commit()
 
     def load_topics(self):
-        """[(chat_id, thread_id, name)]"""
+        """[(chat_id, thread_id)] - the registry; names come from load_meta()."""
         with self.lock:
             return self.conn.execute(
-                "SELECT chat_id, thread_id, name FROM topics").fetchall()
+                "SELECT chat_id, thread_id FROM topics").fetchall()
 
     def remove_topic(self, chat_id, thread_id):
         """Drop a dead topic from the registry (lazy cleanup after a failed ping)."""

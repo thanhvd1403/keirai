@@ -5,6 +5,7 @@ nothing to fix - an unconditional UPDATE there cost a commit+fsync at every
 boot (500ms of a 1.8s restart on this disk).
 """
 import os
+import sqlite3
 import tempfile
 import unittest
 
@@ -67,6 +68,51 @@ class StoreCase(unittest.TestCase):
         before = open(self.path, "rb").read()
         sessions.Store(self.path).conn.close()
         self.assertEqual(before, open(self.path, "rb").read())
+
+    def test_topic_name_folds_into_session_meta_and_column_drops(self):
+        """A database from the two-name era keeps its titles: any name that
+        exists only in topics.name moves to session_meta.name, then the column
+        is dropped so the two can never drift again."""
+        conn = sqlite3.connect(self.path)
+        conn.executescript("""
+            CREATE TABLE topics (chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
+                                 name TEXT, PRIMARY KEY (chat_id, thread_id));
+            CREATE TABLE session_meta (chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
+                                 session_id TEXT, name TEXT,
+                                 cost_usd REAL NOT NULL DEFAULT 0,
+                                 tokens_in INTEGER NOT NULL DEFAULT 0,
+                                 tokens_out INTEGER NOT NULL DEFAULT 0,
+                                 tokens_cached_read INTEGER NOT NULL DEFAULT 0,
+                                 tokens_cached_write INTEGER NOT NULL DEFAULT 0,
+                                 PRIMARY KEY (chat_id, thread_id));
+            INSERT INTO topics VALUES (1, 10, 'from the topic column');
+            INSERT INTO topics VALUES (1, 11, 'unbound topic');
+            INSERT INTO session_meta (chat_id, thread_id, session_id, name)
+                 VALUES (1, 10, 'sid-a', NULL);
+            INSERT INTO session_meta (chat_id, thread_id, session_id, name)
+                 VALUES (1, 12, 'sid-b', 'kept');
+        """)
+        conn.commit()
+        conn.close()
+
+        store = sessions.Store(self.path)
+        cols = {r[1] for r in store.conn.execute("PRAGMA table_info(topics)")}
+        self.assertNotIn("name", cols, "topics.name should be gone")
+        names = {k: m["name"] for k, m in store.load_meta().items()}
+        self.assertEqual(names[(1, 10)], "from the topic column")   # folded in
+        self.assertEqual(names[(1, 12)], "kept")                    # untouched
+        self.assertEqual(sorted(store.load_topics()), [(1, 10), (1, 11)])
+        store.close()
+
+    def test_topic_name_migration_is_a_noop_the_second_time(self):
+        store = sessions.Store(self.path)
+        store.add_topic(7, 5)
+        store.close()
+        again = sessions.Store(self.path)      # second boot: no DDL, no writes
+        self.assertEqual(again.load_topics(), [(7, 5)])
+        self.assertEqual({r[1] for r in again.conn.execute("PRAGMA table_info(topics)")},
+                         {"chat_id", "thread_id"})
+        again.close()
 
 class AppendOnlyCase(unittest.TestCase):
     """History is append-only: one row per message, written once. Compaction

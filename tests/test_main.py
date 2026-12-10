@@ -1131,7 +1131,7 @@ class TestPersistence(unittest.TestCase):
         state.model[(100, 77)] = "go/m"
         state.persist(100, 77)
         state.topics.setdefault(100, []).append(77)
-        self.store.add_topic(100, 77, "work")
+        self.store.add_topic(100, 77)
 
         state2 = main.State(True, store=self.store)  # simulated restart
         self.assertEqual(state2.get_history(100, 77), hist)
@@ -1156,8 +1156,8 @@ class TestPersistence(unittest.TestCase):
         self.assertEqual(state2.history.get((9, 3)), None)
 
     def test_delete_chat_returns_topics(self):
-        self.store.add_topic(42, 11, "a")
-        self.store.add_topic(42, 22, "b")
+        self.store.add_topic(42, 11)
+        self.store.add_topic(42, 22)
         self.store.save_session(42, 11, None, [{"role": "user", "content": "x"}])
         got = self.store.delete_chat(42)
         self.assertEqual(sorted(got), [11, 22])
@@ -1212,7 +1212,8 @@ class TestCLI(unittest.TestCase):
         store = sessions.Store(self.db)
         store.save_session(100, 0, "go/m", [{"role": "user", "content": "a"}] * 3)
         store.save_session(100, 77, None, [{"role": "user", "content": "b"}])
-        store.add_topic(100, 77, "old name")
+        store.add_topic(100, 77)
+        store.set_session_name(100, 77, "old name")
         store.close()
 
     def tearDown(self):
@@ -1254,7 +1255,7 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(code, 0)
         import sessions
         store = sessions.Store(self.db)
-        names = {(c, t): n for c, t, n in store.load_topics()}
+        names = {k: m.get("name") for k, m in store.load_meta().items()}
         store.close()
         self.assertEqual(names[(100, 77)], "new name")
 
@@ -3483,3 +3484,54 @@ class TestSessionHeader(unittest.TestCase):
             out = main._session_header(raw)
             self.assertNotIn("20261108", out)
             self.assertRegex(out, r"^[0-9a-f]{32}$")
+
+
+class TestTopicRenameWitness(unittest.TestCase):
+    """The topic title is a VIEW of the session name, and the session is the
+    only place a name is stored now. So a rename made in the Telegram client
+    has to land on the bound session - otherwise it is lost at the next
+    restart, since topics.name no longer exists to hold it."""
+
+    def setUp(self):
+        import sessions
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        self.store = sessions.Store(os.path.join(self._dir.name, "s.db"))
+        self.cfg = make_config()
+        self.tg = FakeTG()
+        self.state = main.State(True, store=self.store)
+        disable_titles(self)
+
+    def test_client_rename_lands_on_the_bound_session(self):
+        self.state.create_session(100, 55)          # bound: memory + store rows
+        self.state.get_history(100, 55).append({"role": "user", "content": "x"})
+        self.state.persist(100, 55)
+        self.state.topic_names[(100, 55)] = "placeholder"
+        m = msg(text="", message_thread_id=55)
+        m["forum_topic_edited"] = {"name": "renamed on the phone"}
+        main.handle_message(self.cfg, self.tg, m, self.state)
+        self.assertEqual(self.state.session_name(100, 55), "renamed on the phone")
+        self.assertEqual(self.store.load_meta()[(100, 55)]["name"],
+                         "renamed on the phone")
+        self.assertEqual(self.state.meta[(100, 55)]["name_src"], "user")
+        self.assertEqual(self.tg.sent, [])          # service message: never hinted
+
+    def test_client_rename_on_an_unbound_topic_is_memory_only(self):
+        """No session, so nowhere to persist - and that must not raise."""
+        m = msg(text="", message_thread_id=66)
+        m["forum_topic_edited"] = {"name": "no session here"}
+        main.handle_message(self.cfg, self.tg, m, self.state)
+        self.assertEqual(self.state.topic_names[(100, 66)], "no session here")
+        self.assertNotIn((100, 66), self.store.load_meta())
+        self.assertEqual(self.tg.sent, [])
+
+    def test_user_rename_beats_the_agent_titler(self):
+        """`name_src: user` is what stops the derived title overwriting it."""
+        self.state.create_session(100, 77)
+        self.state.get_history(100, 77).append({"role": "user", "content": "x"})
+        self.state.persist(100, 77)
+        self.state.topic_names[(100, 77)] = "chosen by hand"
+        self.state.meta[(100, 77)]["name"] = "chosen by hand"
+        self.state.meta[(100, 77)]["name_src"] = "user"
+        self.assertIsNone(main._maybe_name_session(
+            self.cfg, self.tg, msg(text="hi", message_thread_id=77), self.state, []))

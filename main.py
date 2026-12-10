@@ -146,9 +146,10 @@ class State:
         for key in list(self.history):
             if key not in self.meta:  # sessions predating meta (or meta-less)
                 self.ensure_meta(key[0], key[1])
-        for chat_id, thread_id, name in self.store.load_topics():
+        for chat_id, thread_id in self.store.load_topics():
             self.topics.setdefault(chat_id, []).append(thread_id)
-            self.topic_names[(chat_id, thread_id)] = name or ""
+        # topic titles are not loaded: the session name is the only name, and
+        # topic_names only carries what Telegram told us since this boot
         for chat_id, tids in self.topics.items():
             self.session_count[chat_id] = len(tids) + 1
 
@@ -502,7 +503,7 @@ def cmd_new(cfg, tg, msg, thread_id, state):
             state.topics[chat_id].append(tid)
         state.topic_names[(chat_id, tid)] = placeholder
         if state.store:
-            state.store.add_topic(chat_id, tid, placeholder)
+            state.store.add_topic(chat_id, tid)
         state.create_session(chat_id, tid, name=name or None)
         log.info("session created: chat=%s topic=%s name=%r", chat_id, tid, name)
         tg.send(chat_id, "new session started in a topic - type here", tid)
@@ -767,7 +768,7 @@ def _switch_new_topic(cfg, tg, chat_id, sid, state):
         state.topics[chat_id].append(tid)
     state.topic_names[(chat_id, tid)] = name
     if state.store:
-        state.store.add_topic(chat_id, tid, name)
+        state.store.add_topic(chat_id, tid)
     state.move_session(chat_id, src, tid)
     log.info("session %s moved to new topic %s (chat=%s)", sid, tid, chat_id)
     tg.send(chat_id, "session <b>%s</b> has its own topic now - continue there"
@@ -903,8 +904,6 @@ def cmd_rename(cfg, tg, msg, thread_id, state):
         except Exception as e:
             _err(tg, msg, thread_id, "could not rename topic: %s" % e)
             return
-        if state.store:
-            state.store.set_topic_name(chat_id, thread_id, name)
         state.topic_names[(chat_id, thread_id)] = name
     meta = state.ensure_meta(chat_id, thread_id)
     meta["name"] = name
@@ -1150,7 +1149,7 @@ def _session_report(cfg, state, chat_id, thread_id):
     history = state.history.get(key) or []
     meta = state.ensure_meta(chat_id, thread_id)
     model = state.model_for(chat_id, thread_id, cfg.default_model)
-    name = state.topic_names.get(key) or meta.get("name") or "session"
+    name = meta.get("name") or state.topic_names.get(key) or "session"
     fmt = lambda n: "{:,}".format(int(n))  # noqa: E731 - tiny local helper
     ctx_max = _model_context(cfg, model)
     used_tok = _history_tokens(history, cfg)
@@ -1387,11 +1386,6 @@ def _apply_title(cfg, tg, state, chat_id, thread_id, title, source):
         try:
             tg.edit_topic(chat_id, thread_id, title)
             state.topic_names[(chat_id, thread_id)] = title
-            if state.store:
-                # the topics row caches the Telegram title: keep it in step, or
-                # a restart reloads the stale placeholder ("New session") and
-                # every later mirror starts from the wrong name
-                state.store.set_topic_name(chat_id, thread_id, title)
         except Exception as e:
             log.warning("topic title rename failed: %s", e)
     log.info("session titled (%s): chat=%s thread=%s %r",
@@ -2797,13 +2791,22 @@ def _witness_topic_event(chat_id, thread_id, msg, state):
             state.topics[chat_id].append(thread_id)
         state.topic_names[(chat_id, thread_id)] = name
         if state.store:
-            state.store.add_topic(chat_id, thread_id, name)
+            state.store.add_topic(chat_id, thread_id)
         return
     edited = msg.get("forum_topic_edited")
     if isinstance(edited, dict) and edited.get("name"):
+        # The topic title is a VIEW of the session name, and the session name is
+        # the only name stored. So a rename done in the Telegram client IS the
+        # rename: it lands on the bound session (user provenance, so the agent
+        # titler never overwrites it). An unbound topic has nowhere to keep it -
+        # memory only, forgotten at restart, which is what unbound means.
         state.topic_names[(chat_id, thread_id)] = edited["name"]
-        if state.store:
-            state.store.set_topic_name(chat_id, thread_id, edited["name"])
+        if state.session_at(chat_id, thread_id):
+            meta = state.ensure_meta(chat_id, thread_id)
+            meta["name"] = edited["name"]
+            meta["name_src"] = "user"
+            if state.store:
+                state.store.set_session_name(chat_id, thread_id, edited["name"])
 
 
 def handle_message(cfg, tg, msg, state):
